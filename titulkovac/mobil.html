@@ -118,6 +118,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .checks{list-style:none;padding:0}
 .checks li{padding-left:24px;position:relative}
 .checks li::before{position:absolute;left:0;top:0;font-weight:bold}
+.evlog{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12px/1.45 Consolas,"DejaVu Sans Mono",monospace;max-height:240px;overflow:auto;white-space:pre-wrap;margin:6px 0 10px}
 .checks li.ok::before{content:"✓";color:var(--ok)}.checks li.bad::before{content:"✗";color:var(--err)}.checks li.meh::before{content:"•";color:var(--dim)}
 #histList{list-style:none;margin:0;padding:0}
 .seg{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:10px 2px;border-bottom:1px solid var(--line)}
@@ -204,6 +205,11 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 
       <h3>Kontrola</h3>
       <ul id="checks" class="checks"></ul>
+
+      <h3>Záznam poslechu</h3>
+      <p class="hint">Když se přepis zasekne, zkopíruj záznam a pošli ho Claudovi.</p>
+      <pre id="evLog" class="evlog"></pre>
+      <button id="btnCopyLog" class="btn" type="button">Kopírovat záznam</button>
     </div>
   </div>
 </dialog>
@@ -291,6 +297,18 @@ function setStatus(kind, text) {
   kinoDot.title = text;
 }
 function showRestarts() { restartsEl.textContent = R.restarts ? '· navázáno ' + R.restarts + '×' : ''; }
+
+/* ---------- záznam událostí (pro hledání chyb) ---------- */
+var LOG = [];
+function logEv(msg) {
+  var d = new Date();
+  LOG.push(pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '  ' + msg);
+  if (LOG.length > 150) LOG.shift();
+  var dlg = document.getElementById('dlgSettings');
+  if (dlg && dlg.open) renderLog();
+}
+function logText() { return ['Titulkovač (mobil) · ' + UA + ' · překlad: ' + TR.mode].concat(LOG).join('\n'); }
+function renderLog() { var p = document.getElementById('evLog'); if (p) { p.textContent = LOG.length ? LOG.join('\n') : 'Zatím nic. Záznam začne po spuštění poslechu.'; p.scrollTop = p.scrollHeight; } }
 var toastTimer = null;
 function toast(msg) { var t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.hidden = true; }, 2300); }
 function applyLook() {
@@ -532,10 +550,12 @@ function newRec() {
   rec.lang = 'cs-CZ'; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
   if ('unspokenPunctuation' in rec) { try { rec.unspokenPunctuation = true; } catch (e) {} }
   function alive() { return sid === R.sid; }
-  rec.onstart = function () { if (!alive()) return; R.state = 'running'; R.lastEv = Date.now(); onListening(); };
-  rec.onaudiostart = rec.onsoundstart = rec.onspeechstart = function () { if (alive()) R.lastEv = Date.now(); };
+  rec.onstart = function () { if (!alive()) return; R.state = 'running'; R.lastEv = Date.now(); logEv('poslech běží'); onListening(); };
+  rec.onaudiostart = function () { if (alive()) { R.lastEv = Date.now(); logEv('zvuk připojen'); } };
+  rec.onsoundstart = function () { if (alive()) { R.lastEv = Date.now(); logEv('slyším zvuk'); } };
+  rec.onspeechstart = function () { if (alive()) { R.lastEv = Date.now(); logEv('slyším řeč'); } };
   rec.onresult = function (e) { if (alive()) onResult(e); };
-  rec.onerror = function (e) { if (!alive()) return; R.err = e.error || 'unknown'; R.lastEv = Date.now(); };
+  rec.onerror = function (e) { if (!alive()) return; R.err = e.error || 'unknown'; R.lastEv = Date.now(); logEv('chyba: ' + R.err + (e.message ? ' (' + e.message + ')' : '')); };
   rec.onend = function () { if (alive()) onEnd(); };
   return rec;
 }
@@ -547,16 +567,18 @@ function startSession() {
   var rec = newRec();
   R.rec = rec; R.state = 'starting'; R.startedAt = R.lastEv = Date.now(); R.err = null; R.gotResult = false;
   SESS = newSess();
+  logEv('start relace ' + (R.restarts + 1));
   try { rec.start(); }
-  catch (err) { R.sid++; R.rec = null; R.fails++; scheduleRestart(backoff()); }
+  catch (err) { logEv('start selhal: ' + (err && err.name)); R.sid++; R.rec = null; R.fails++; scheduleRestart(backoff()); }
 }
 function backoff() { var st = [400, 1000, 2000, 4000, 7000, 10000]; return st[Math.min(Math.max(R.fails, 1) - 1, st.length - 1)]; }
 function scheduleRestart(ms, quiet) {
   clearTimeout(R.timer); R.state = 'waiting';
   if (!quiet) setStatus('busy', 'Navazuji…');
+  logEv('navazuji za ' + (ms / 1000).toFixed(1).replace('.', ',') + ' s');
   R.timer = setTimeout(function () { R.timer = null; startSession(); }, ms);
 }
-function pauseHidden() { clearTimeout(R.timer); R.timer = null; R.state = 'paused'; setStatus('busy', 'Pozastaveno'); }
+function pauseHidden() { if (R.state !== 'paused') logEv('pozastaveno – displej zhasl nebo jsi v jiné aplikaci'); clearTimeout(R.timer); R.timer = null; R.state = 'paused'; setStatus('busy', 'Pozastaveno'); }
 function onListening() { setStatus('listening', 'Poslouchám'); renderStage(); }
 function onResult(e) {
   R.lastEv = Date.now(); R.gotResult = true; R.fails = 0; R.quick = 0; R.noSpeech = 0;
@@ -585,12 +607,15 @@ function tidyCs(t) {
   return t;
 }
 function commitFinal(raw) {
-  var cs = tidyCs(dedupe(raw));
+  var kept = dedupe(raw), cs = tidyCs(kept);
+  var rawN = String(raw || '').trim().split(/\s+/).filter(Boolean).length, keptN = kept.split(' ').filter(Boolean).length;
+  if (rawN > keptN) logEv('odstraněno opakování (' + (rawN - keptN) + ' slov)');
   interimCs = ''; interimEn = ''; interimGen++;
   if (!cs) { renderStage(); return; }
   var s = { id: ++idSeq, t: Date.now(), cs: cs, en: '', st: 'pending' };
   H.push(s); live.push(s); if (live.length > 30) live.shift();
   appendHistory(s); renderStage(); saveH();
+  logEv('věta: ' + (cs.length > 60 ? cs.slice(0, 60) + '…' : cs));
   TR.queue.push(s); pump();
 }
 function flushInterim() { if (interimCs) commitFinal(interimCs); }
@@ -603,6 +628,7 @@ function onEnd() {
   if (document.visibilityState === 'hidden') { pauseHidden(); return; }
   R.restarts++; showRestarts();
   var life = Date.now() - R.startedAt;
+  logEv('konec relace po ' + Math.round(life / 1000) + ' s' + (R.gotResult ? '' : ', nic nerozpoznáno'));
   if (err === 'no-speech') {                              // ticho: chvíli počkat, ať telefon nepípá pořád dokola
     R.noSpeech++; R.fails = 0; R.quick = 0;
     var d = R.noSpeech <= 2 ? 0 : Math.min(1500, 500 * (R.noSpeech - 2));
@@ -616,6 +642,7 @@ function onEnd() {
   else if (R.quick === 5) warnOnce('quick', 'warn', MSG.quickFail);
 }
 function kick() {
+  logEv('hlídač: Chrome se dlouho neozval, spouštím znovu');
   flushInterim();
   var old = R.rec; R.sid++; R.rec = null;
   try { if (old) old.abort(); } catch (e) {}
@@ -632,7 +659,7 @@ setInterval(function () {
 document.addEventListener('visibilitychange', function () {
   if (!R.want || document.visibilityState !== 'visible') return;
   keepAwake(true);
-  if (R.state === 'paused' || R.state === 'waiting' || !R.rec) startSession();
+  if (R.state === 'paused' || R.state === 'waiting' || !R.rec) { logEv('zpátky v Chromu, navazuji'); startSession(); }
 });
 function fatal(html) { stopListening(true); setStatus('error', 'Chyba'); showNotice('err', html); }
 
@@ -656,6 +683,7 @@ function onStartClick() {
   hideNotice();
   prepareTranslator();
   R.want = true; R.fails = 0; R.quick = 0; R.noSpeech = 0; R.restarts = 0; showRestarts();
+  logEv('spuštěno');
   addSeparatorIfNeeded();
   setBtn(true); setStatus('busy', 'Spouštím…');
   keepAwake(true);
@@ -837,7 +865,11 @@ $('#setEngine').addEventListener('change', function (e) {
 btnStart.addEventListener('click', onStartClick);
 $('#btnKino').addEventListener('click', enterKino);
 $('#btnKinoExit').addEventListener('click', exitKino);
-$('#btnSettings').addEventListener('click', function () { fillSettings(); openDlg($('#dlgSettings')); });
+$('#btnSettings').addEventListener('click', function () { fillSettings(); renderLog(); openDlg($('#dlgSettings')); });
+$('#btnCopyLog').addEventListener('click', function () {
+  (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(logText()) : Promise.reject())
+    .then(function () { toast('Záznam je zkopírovaný, vlož ho do chatu.'); }, function () { toast('Kopírování se nepovedlo.'); });
+});
 $('#btnHist').addEventListener('click', function () { renderHistory(); openDlg(dlgHist); });
 $$('[data-fs]').forEach(function (b) { b.addEventListener('click', function (e) { e.stopPropagation(); setSize(S.enSize + (+b.dataset.fs)); if (body.classList.contains('kino')) wakeKinoBar(); }); });
 $('#btnCopy').addEventListener('click', function () {

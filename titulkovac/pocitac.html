@@ -132,6 +132,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .checks li.ok::before{content:"✓";color:var(--ok)}
 .checks li.bad::before{content:"✗";color:var(--err)}
 .checks li.meh::before{content:"•";color:var(--dim)}
+.evlog{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12px/1.45 Consolas,"DejaVu Sans Mono",monospace;max-height:240px;overflow:auto;white-space:pre-wrap;margin:0 0 10px}
 .dlg-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:16px}
 .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:10px 18px;border-radius:999px;font-size:15px;z-index:10}
 
@@ -210,7 +211,10 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 
     <h3>Zvuk</h3>
     <div class="row"><label for="setMic">Mikrofon</label><select id="setMic"><option value="">Výchozí mikrofon systému</option></select><span class="hint">Seznam se naplní po prvním povolení mikrofonu.</span></div>
-    <label class="chk"><input id="setClean" type="checkbox"> <span>Potlačit šum a vyrovnávat hlasitost mikrofonu <span class="hint">(když to bez toho rozpoznává hůř, zkus vypnout)</span></span></label>
+    <div class="row"><label for="setMicMode">Jak předávat zvuk z mikrofonu rozpoznávání</label>
+      <select id="setMicMode"><option value="auto">Automaticky (doporučeno)</option><option value="chrome">Mikrofon otevírá přímo Chrome</option><option value="track">Přes vlastní zvukovou stopu (umí vybraný mikrofon)</option></select>
+      <span class="hint">Když se přepis zasekává, zkus druhou možnost.</span></div>
+    <label class="chk"><input id="setClean" type="checkbox"> <span>Potlačit šum a vyrovnávat hlasitost mikrofonu <span class="hint">(platí pro vlastní zvukovou stopu; když to rozpoznává hůř, zkus vypnout)</span></span></label>
 
     <h3>Překlad</h3>
     <div class="row"><label for="setEngine">Překladač</label>
@@ -219,6 +223,11 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 
     <h3>Kontrola prohlížeče</h3>
     <ul id="checks" class="checks"></ul>
+
+    <h3>Záznam poslechu</h3>
+    <p class="hint">Když se přepis zasekne, zkopíruj záznam a pošli ho Claudovi.</p>
+    <pre id="evLog" class="evlog"></pre>
+    <button id="btnCopyLog" class="btn" type="button">Kopírovat záznam</button>
   </div>
 </dialog>
 
@@ -285,7 +294,7 @@ var store = {
   get: function (k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
   set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
 };
-var DEF = { enSize: 46, showCs: true, liveTr: true, theme: 'dark', micId: '', cleanAudio: true, engine: 'auto', mmEmail: '', src: 'mic' };
+var DEF = { enSize: 46, showCs: true, liveTr: true, theme: 'dark', micId: '', cleanAudio: true, engine: 'auto', mmEmail: '', src: 'mic', micMode: 'auto' };
 var firstRun = !store.get(KEY_S, null);
 var S = Object.assign({}, DEF, store.get(KEY_S, {}));
 function saveS() { store.set(KEY_S, S); }
@@ -370,6 +379,20 @@ function setStatus(kind, text) {
   stageDot.className = 'sdot ' + kind; stageDot.title = text;
 }
 function showRestarts() { restartsEl.textContent = R.restarts ? '· navázáno ' + R.restarts + '×' : ''; }
+
+/* ---------- záznam událostí (pro hledání chyb) ---------- */
+var LOG = [];
+function logEv(msg) {
+  var d = new Date();
+  LOG.push(pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '  ' + msg);
+  if (LOG.length > 150) LOG.shift();
+  var dlg = document.getElementById('dlgSettings');
+  if (dlg && dlg.open) renderLog();
+}
+function logText() {
+  return ['Titulkovač (počítač) · ' + browserName() + ' · ' + location.protocol.replace(':', '') + ' · překlad: ' + TR.mode + ' · zdroj: ' + srcKind + (useTrack ? ' (vlastní stopa)' : ' (mikrofon přes Chrome)')].concat(LOG).join('\n');
+}
+function renderLog() { var p = document.getElementById('evLog'); if (p) { p.textContent = LOG.length ? LOG.join('\n') : 'Zatím nic. Záznam začne po spuštění poslechu.'; p.scrollTop = p.scrollHeight; } }
 var toastTimer = null;
 function toast(msg) { var t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.hidden = true; }, 2200); }
 
@@ -520,8 +543,10 @@ function prepareTranslator() {
   } catch (e) { p = Promise.reject(e); }
   TR.creating = p.then(function (t) {
     TR.translator = t; TR.mode = 'builtin'; TR.progress = null; trAvail = 'available'; updateTrInfo(); renderStage(); pump();
+    logEv('překladač Chromu připravený');
   }, function (err) {
     TR.creating = null; TR.mode = 'online'; TR.note = err && err.name; updateTrInfo();
+    logEv('překladač Chromu nejde (' + (err && err.name) + '), překládám online');
     warnOnce('fallback', 'warn', MSG.trFallback); pump();
   });
 }
@@ -600,13 +625,23 @@ function newRec() {
   rec.lang = 'cs-CZ'; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
   if ('unspokenPunctuation' in rec) { try { rec.unspokenPunctuation = true; } catch (e) {} }
   function alive() { return sid === R.sid; }
-  rec.onstart = function () { if (!alive()) return; R.state = 'running'; R.lastEv = Date.now(); onListening(); };
-  rec.onaudiostart = rec.onsoundstart = rec.onspeechstart = function () { if (alive()) R.lastEv = Date.now(); };
+  rec.onstart = function () { if (!alive()) return; R.state = 'running'; R.lastEv = Date.now(); logEv('poslech běží'); onListening(); };
+  rec.onaudiostart = function () { if (alive()) { R.lastEv = Date.now(); logEv('zvuk připojen'); } };
+  rec.onsoundstart = function () { if (alive()) { R.lastEv = Date.now(); logEv('slyším zvuk'); } };
+  rec.onspeechstart = function () { if (alive()) { R.lastEv = Date.now(); logEv('slyším řeč'); } };
   rec.onresult = function (e) { if (alive()) onResult(e); };
-  rec.onerror = function (e) { if (!alive()) return; R.err = e.error || 'unknown'; R.lastEv = Date.now(); };
+  rec.onerror = function (e) { if (!alive()) return; R.err = e.error || 'unknown'; R.lastEv = Date.now(); logEv('chyba: ' + R.err + (e.message ? ' (' + e.message + ')' : '')); };
   rec.onend = function () { if (alive()) onEnd(); };
   return rec;
 }
+/* mikrofon: na webové adrese ho otevírá přímo Chrome (osvědčená cesta),
+   vlastní zvukovou stopu jen u souboru z počítače nebo u vybraného mikrofonu */
+function trackForMic() {
+  if (!TRACK_CAPABLE || S.micMode === 'chrome') return false;
+  if (S.micMode === 'track') return true;
+  return location.protocol === 'file:' || !!S.micId;
+}
+var LV = { sum: 0, n: 0, max: 0 };
 function startSession() {
   clearTimeout(R.timer); R.timer = null;
   if (!R.want) return;
@@ -614,9 +649,13 @@ function startSession() {
   if (R.rec) { var prev = R.rec; R.sid++; R.rec = null; try { prev.abort(); } catch (e) {} }   // nikdy dvě relace naráz
   var rec = newRec();
   R.rec = rec; R.state = 'starting'; R.startedAt = R.lastEv = Date.now(); R.err = null; R.gotResult = false;
+  LV = { sum: 0, n: 0, max: 0 };
+  var withTrack = useTrack && audioTrack && audioTrack.readyState === 'live';
+  logEv('start relace ' + (R.restarts + 1) + (srcKind === 'tab' ? ' – zvuk z karty' : withTrack ? ' – mikrofon přes vlastní stopu' : ' – mikrofon přes Chrome'));
   try {
-    if (useTrack && audioTrack && audioTrack.readyState === 'live') rec.start(audioTrack); else rec.start();
+    if (withTrack) rec.start(audioTrack); else rec.start();
   } catch (err) {
+    logEv('start selhal: ' + (err && err.name));
     if (useTrack && srcKind === 'mic' && err && err.name === 'TypeError') useTrack = false;   // starší prohlížeč: vlastní stopu neumí
     R.sid++; R.rec = null; R.fails++;
     scheduleRestart(backoff());
@@ -626,6 +665,7 @@ function backoff() { var st = [300, 800, 1500, 3000, 6000, 10000]; return st[Mat
 function scheduleRestart(ms) {
   clearTimeout(R.timer); R.state = 'waiting';
   setStatus('busy', 'Navazuji…');
+  logEv('navazuji za ' + (ms / 1000).toFixed(1).replace('.', ',') + ' s');
   R.timer = setTimeout(function () { R.timer = null; startSession(); }, ms);
 }
 function onListening() { setStatus('listening', 'Poslouchám'); renderStage(); }
@@ -662,6 +702,7 @@ function commitFinal(raw) {
   var s = { id: ++idSeq, t: Date.now(), cs: cs, en: '', st: 'pending' };
   H.push(s); live.push(s); if (live.length > 30) live.shift();
   appendHistory(s); renderStage(); saveH();
+  logEv('věta: ' + (cs.length > 60 ? cs.slice(0, 60) + '…' : cs));
   TR.queue.push(s); pump();
 }
 /* rozpracovanou větu při ukončení relace nezahodit */
@@ -677,9 +718,14 @@ function onEnd() {
   }
   if (err === 'language-not-supported') { fatal(MSG.lang); return; }
   if (err === 'audio-capture' && srcKind === 'mic' && (!audioTrack || audioTrack.readyState !== 'live')) { reacquireMic(); return; }
-  if (err === 'audio-capture' && srcKind === 'mic' && useTrack && R.fails >= 2) useTrack = false;   // záloha: ať si mikrofon otevře Chrome sám
-  R.restarts++; showRestarts();
+  if (err === 'audio-capture' && srcKind === 'mic' && useTrack && R.fails >= 2) { useTrack = false; logEv('přepínám: mikrofon otevře přímo Chrome'); }
   var life = Date.now() - R.startedAt;
+  var lvl = TEST.forceLevel != null ? TEST.forceLevel : (LV.n ? Math.round(LV.sum / LV.n) : -1);
+  logEv('konec relace po ' + Math.round(life / 1000) + ' s' + (R.gotResult ? '' : ', nic nerozpoznáno') + (lvl >= 0 ? ', hlasitost ' + lvl + ' %' : ''));
+  /* zvuk je slyšet, ale z vlastní stopy opakovaně nic → zkusit, ať mikrofon otevře Chrome sám */
+  R.deaf = (!R.gotResult && lvl >= 20) ? (R.deaf || 0) + 1 : 0;
+  if (srcKind === 'mic' && useTrack && S.micMode !== 'track' && R.deaf >= 3) { useTrack = false; R.deaf = 0; logEv('zvuk je slyšet, ale nic se nerozpoznává → mikrofon otevře přímo Chrome'); }
+  R.restarts++; showRestarts();
   var routine = !err || err === 'no-speech' || err === 'aborted';
   if (routine && (R.gotResult || life > 2500 || err === 'no-speech')) R.fails = 0; else R.fails++;
   if (R.fails === 0) { startSession(); return; }        // hned, bez čekání
@@ -688,6 +734,7 @@ function onEnd() {
   if (err === 'network' && R.fails >= 3) warnOnce('net-' + Math.floor(Date.now() / 300000), 'warn', MSG.net);
 }
 function kick() {
+  logEv('hlídač: Chrome se dlouho neozval, spouštím znovu');
   flushInterim();
   var old = R.rec; R.sid++; R.rec = null;
   try { if (old) old.abort(); } catch (e) {}
@@ -734,6 +781,7 @@ function acquire(kind) {
       var t = stream.getAudioTracks()[0];
       if (!t) { stream.getTracks().forEach(function (x) { x.stop(); }); throw { name: 'NoAudio' }; }
       srcStream = stream; useTrack = true;
+      logEv('sdílený zvuk: ' + (t.label || 'karta/obrazovka'));
       return t;
     });
   }
@@ -746,7 +794,8 @@ function acquire(kind) {
     }
     throw err;
   }).then(function (stream) {
-    srcStream = stream; useTrack = TRACK_CAPABLE; listMics();
+    srcStream = stream; useTrack = trackForMic(); listMics();
+    var mt = stream.getAudioTracks()[0]; logEv('mikrofon: ' + ((mt && mt.label) || 'výchozí'));
     return stream.getAudioTracks()[0] || null;
   });
 }
@@ -821,7 +870,9 @@ function tickMeter() {
   meter.an.getFloatTimeDomainData(meter.buf);
   var sum = 0; for (var i = 0; i < meter.buf.length; i++) sum += meter.buf[i] * meter.buf[i];
   var db = 20 * Math.log10(Math.sqrt(sum / meter.buf.length) + 1e-8);
-  meterBar.style.width = Math.max(0, Math.min(100, (db + 60) / 60 * 100)).toFixed(0) + '%';
+  var pct = Math.max(0, Math.min(100, (db + 60) / 60 * 100));
+  meterBar.style.width = pct.toFixed(0) + '%';
+  LV.sum += pct; LV.n++; if (pct > LV.max) LV.max = pct;
 }
 function stopMeter() {
   clearInterval(meter.iv); meter.iv = 0;
@@ -863,7 +914,8 @@ function onStartClick() {
     if (token !== startToken) { if (srcStream) stopTracks(); return; }
     delete btnStart.dataset.busy;
     srcKind = kind; useNewTrack(track);
-    R.want = true; R.fails = 0; R.restarts = 0; R.triedNoTrack = false; showRestarts();
+    R.want = true; R.fails = 0; R.restarts = 0; R.triedNoTrack = false; R.deaf = 0; showRestarts();
+    logEv('spuštěno – ' + (kind === 'tab' ? 'zvuk z karty/obrazovky' : 'mikrofon') + ', ' + browserName());
     addSeparatorIfNeeded();
     setBtn('listening'); lockSource(true); keepAwake(true);
     startSession(); renderStage();
@@ -872,10 +924,12 @@ function onStartClick() {
     if (token !== startToken) return;
     delete btnStart.dataset.busy;
     setBtn('idle'); setStatus('idle', 'Připraveno');
+    logEv('zdroj zvuku nejde spustit: ' + (err && err.name));
     stopTracks(); sourceError(kind, err);
   });
 }
 function stopListening(quiet) {
+  if (R.want) logEv('zastaveno');
   startToken++;
   R.want = false; clearTimeout(R.timer); R.timer = null;
   delete btnStart.dataset.busy;
@@ -1095,6 +1149,7 @@ function fillSettings() {
   $('#setCs').checked = S.showCs; $('#setLive').checked = S.liveTr;
   $('#setTheme').value = S.theme; $('#setClean').checked = S.cleanAudio;
   $('#setEngine').value = S.engine; $('#setEmail').value = S.mmEmail;
+  $('#setMicMode').value = S.micMode || 'auto';
   updateTrInfo();
 }
 $('#setSize').addEventListener('input', function (e) { S.enSize = +e.target.value; $('#setSizeVal').textContent = S.enSize + ' px'; applyLook(); saveS(); });
@@ -1103,6 +1158,11 @@ $('#setLive').addEventListener('change', function (e) { S.liveTr = e.target.chec
 $('#setTheme').addEventListener('change', function (e) { S.theme = e.target.value; applyLook(); saveS(); });
 $('#setMic').addEventListener('change', function (e) { S.micId = e.target.value; saveS(); switchMic(); });
 $('#setClean').addEventListener('change', function (e) { S.cleanAudio = e.target.checked; saveS(); switchMic(); });
+$('#setMicMode').addEventListener('change', function (e) { S.micMode = e.target.value; saveS(); logEv('nastavení: ' + e.target.options[e.target.selectedIndex].text); switchMic(); });
+$('#btnCopyLog').addEventListener('click', function () {
+  (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(logText()) : Promise.reject())
+    .then(function () { toast('Záznam je zkopírovaný, vlož ho do chatu.'); }, function () { toast('Kopírování se nepovedlo.'); });
+});
 $('#setEngine').addEventListener('change', function (e) {
   S.engine = e.target.value; saveS();
   if (S.engine === 'online') { TR.mode = 'online'; pump(); }
@@ -1118,7 +1178,7 @@ btnStart.addEventListener('click', onStartClick);
 btnPip.addEventListener('click', togglePip);
 btnFull.addEventListener('click', toggleFull);
 $('#btnHelp').addEventListener('click', function () { openDlg($('#dlgHelp')); });
-$('#btnSettings').addEventListener('click', function () { fillSettings(); runChecks(); listMics(); openDlg($('#dlgSettings')); });
+$('#btnSettings').addEventListener('click', function () { fillSettings(); runChecks(); listMics(); renderLog(); openDlg($('#dlgSettings')); });
 $$('[data-fs]', stage).forEach(function (b) {
   b.addEventListener('click', function () { S.enSize = Math.max(22, Math.min(110, S.enSize + (+b.dataset.fs))); applyLook(); saveS(); });
 });
