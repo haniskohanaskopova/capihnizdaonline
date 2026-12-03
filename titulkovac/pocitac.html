@@ -194,6 +194,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
       <button id="btnCopy" class="btn" type="button">Kopírovat</button>
       <button id="btnDocx" class="btn" type="button">Uložit do Wordu</button>
       <button id="btnTxt" class="btn" type="button">Uložit .txt</button>
+      <button id="btnFill" class="btn" type="button" hidden>Doplnit překlady</button>
       <button id="btnClear" class="btn ghost danger" type="button">Vymazat</button>
     </div>
     <ol id="histList"></ol>
@@ -294,9 +295,11 @@ var store = {
   get: function (k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
   set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
 };
-var DEF = { enSize: 46, showCs: true, liveTr: true, theme: 'dark', micId: '', cleanAudio: true, engine: 'auto', mmEmail: '', src: 'mic', micMode: 'auto' };
+var DEF = { enSize: 46, showCs: true, liveTr: false, theme: 'dark', micId: '', cleanAudio: true, engine: 'auto', mmEmail: '', src: 'mic', micMode: 'auto', v: 2 };
 var firstRun = !store.get(KEY_S, null);
 var S = Object.assign({}, DEF, store.get(KEY_S, {}));
+/* verze 2: průběžný překlad rozpracované věty je ve výchozím stavu vypnutý (méně zátěže překladače) */
+if ((store.get(KEY_S, {}) || {}).v !== 2 && !firstRun) { S.liveTr = false; S.v = 2; store.set(KEY_S, S); }
 function saveS() { store.set(KEY_S, S); }
 
 /* ---------- co umí prohlížeč ---------- */
@@ -362,6 +365,7 @@ var MSG = {
   tabEnded: 'Sdílení zvuku skončilo, poslech je zastavený.',
   trFallback: 'Vestavěný překladač Chromu se nepodařilo spustit, proto překládám online přes MyMemory. Zdarma je to jen asi 5 000 znaků denně (pár minut pořadu), s e-mailem v Nastavení 50 000. Přepis češtiny běží normálně dál.',
   trStall: 'Překladač se pořád stahuje. Zkontroluj připojení k internetu, česky se mezitím přepisuje dál a překlad se doplní.',
+  trWedged: 'Vestavěný překladač Chromu se opakovaně zasekl, proto teď překládám online přes MyMemory. Bez e-mailu je to asi 5 000 znaků denně, s e-mailem v Nastavení 50 000. Po obnovení stránky to Titulkovač s vestavěným překladačem zkusí znovu.',
   quota: 'Denní limit online překladu MyMemory je vyčerpaný. Přepis češtiny běží dál, překlad naskočí zítra (nebo zadej e-mail v Nastavení).',
   onlineErr: 'Online překlad teď neodpovídá (výpadek sítě?). Přepis běží dál, zkusím to u další věty.',
   noPip: 'Plovoucí okno umí jen Google Chrome na počítači.',
@@ -440,8 +444,11 @@ function segNode(s) {
   return li;
 }
 function updateCount() {
-  var n = 0; for (var i = 0; i < H.length; i++) if (!H[i].sep) n++;
+  var n = 0, miss = 0;
+  for (var i = 0; i < H.length; i++) if (!H[i].sep) { n++; if (!H[i].en && H[i].st !== 'pending') miss++; }
   histCount.textContent = n ? '(' + fmtNum(n) + ' ' + plural(n, 'věta', 'věty', 'vět') + ')' : '';
+  var f = document.getElementById('btnFill');
+  if (f) { f.hidden = !miss; f.textContent = 'Doplnit překlady (' + miss + ')'; }
 }
 function renderHistory() {
   histList.textContent = '';
@@ -496,7 +503,7 @@ function renderStage() {
 }
 
 /* ========== PŘEKLAD ========== */
-var TR = { mode: 'none', translator: null, creating: null, queue: [], busy: false, wantInterim: false, progress: null, startedAt: 0, lastProgressAt: 0, errs: 0, quotaDay: '', warned: {} };
+var TR = { mode: 'none', translator: null, creating: null, queue: [], busy: false, wantInterim: false, progress: null, startedAt: 0, lastProgressAt: 0, errs: 0, ok: 0, reboots: 0, firstOk: false, quotaDay: '', warned: {} };
 var trAvail = null;
 function checkTrAvail() {
   if (!HAS_TR) { trAvail = 'missing'; updateTrInfo(); return Promise.resolve(); }
@@ -580,16 +587,67 @@ function translateOnline(text) {
     });
   }, Promise.resolve()).then(function () { updateTrInfo(); return out.join(' ').trim(); });
 }
+/* Vestavěný překladač se umí zaseknout: každý překlad má časový limit,
+   dlouhý text se dělí na kousky a zaseknutý překladač se spustí znovu. */
+var TR_FINAL_MS = TEST.trTimeoutMs || 12000, TR_INTERIM_MS = TEST.trTimeoutMs || 6000;
+function withTimeout(p, ms) {
+  return new Promise(function (resolve, reject) {
+    var done = false;
+    var t = setTimeout(function () { if (done) return; done = true; var e = new Error('timeout'); e.name = 'TimeoutError'; reject(e); }, ms);
+    Promise.resolve(p).then(function (v) { if (done) return; done = true; clearTimeout(t); resolve(v); },
+      function (e) { if (done) return; done = true; clearTimeout(t); reject(e); });
+  });
+}
+function pieces(text) {
+  var parts = String(text).match(/[^.!?…]+[.!?…]*/g) || [String(text)], out = [], cur = '';
+  parts.forEach(function (p) {
+    var w = p.trim().split(/\s+/).filter(Boolean);
+    while (w.length > 30) { if (cur) { out.push(cur); cur = ''; } out.push(w.splice(0, 30).join(' ')); }
+    p = w.join(' '); if (!p) return;
+    if (cur && (cur + ' ' + p).length > 220) { out.push(cur); cur = p; } else cur = cur ? cur + ' ' + p : p;
+  });
+  if (cur) out.push(cur);
+  return out.length ? out : [String(text)];
+}
+function translateBuiltin(text, ms) {
+  var tr = TR.translator, out = [];
+  return pieces(text).reduce(function (prev, part) {
+    return prev.then(function () { return withTimeout(tr.translate(part), ms).then(function (t) { out.push(String(t || '').trim()); }); });
+  }, Promise.resolve()).then(function () { return out.join(' ').trim(); });
+}
 function translate(text) {
-  if (TR.mode === 'builtin' && TR.translator) return TR.translator.translate(text).then(function (t) { return String(t || '').trim(); });
+  if (TR.mode === 'builtin' && TR.translator) return translateBuiltin(text, TR_FINAL_MS);
   return translateOnline(text);
+}
+function restartTranslator(why) {
+  var old = TR.translator; TR.translator = null; TR.creating = null;
+  try { if (old && old.destroy) old.destroy(); } catch (e) {}
+  TR.reboots = (TR.reboots || 0) + 1;
+  logEv('překladač Chromu ' + why + ', spouštím ho znovu (' + TR.reboots + '.)');
+  if (TR.reboots > 3 || !HAS_TR) {
+    TR.mode = 'online'; updateTrInfo(); warnOnce('wedged', 'warn', MSG.trWedged);
+    logEv('vestavěný překladač se pořád zasekává, překládám online');
+    retryFailed(); setTimeout(pump, 0); return;
+  }
+  TR.mode = 'builtin-loading'; TR.lastProgressAt = Date.now(); updateTrInfo();
+  var p; try { p = Translator.create({ sourceLanguage: 'cs', targetLanguage: 'en' }); } catch (e) { p = Promise.reject(e); }
+  TR.creating = withTimeout(p, 20000).then(function (t) {
+    TR.translator = t; TR.creating = null; TR.mode = 'builtin'; updateTrInfo();
+    logEv('překladač Chromu znovu běží'); retryFailed(); setTimeout(pump, 0);
+  }, function (err) {
+    TR.creating = null; TR.mode = 'online'; updateTrInfo();
+    logEv('překladač Chromu nejde znovu spustit (' + (err && err.name) + '), překládám online');
+    warnOnce('fallback', 'warn', MSG.trFallback); retryFailed(); setTimeout(pump, 0);
+  });
+}
+function retryFailed() {
+  live.forEach(function (s) { if (s.st === 'err' && TR.queue.indexOf(s) < 0) { s.st = 'pending'; updateSegNode(s); TR.queue.push(s); } });
 }
 function onTrError(err) {
   var m = String(err && err.message || err);
   if (m === 'quota') { warnOnce('quota', 'warn', MSG.quota); return; }
-  if (TR.mode === 'builtin') {
-    if (++TR.errs >= 3) { TR.mode = 'online'; TR.translator = null; TR.creating = null; updateTrInfo(); warnOnce('fallback', 'warn', MSG.trFallback); }
-  } else warnOnce('online-' + Math.floor(Date.now() / 60000), 'warn', MSG.onlineErr);
+  if (TR.mode === 'builtin') { if (++TR.errs >= 3) { TR.errs = 0; restartTranslator('hlásí chyby'); } }
+  else warnOnce('online-' + Math.floor(Date.now() / 60000), 'warn', MSG.onlineErr);
 }
 /* fronta: hotové věty mají přednost, průběžný překlad jen když je volno */
 function pump() {
@@ -598,18 +656,30 @@ function pump() {
   var s = TR.queue.shift();
   if (s) {
     TR.busy = true;
-    translate(s.cs).then(function (en) { s.en = en; s.st = en ? 'ok' : 'err'; if (TR.mode === 'builtin') TR.errs = 0; },
-      function (err) { s.st = 'err'; onTrError(err); })
-      .then(function () { TR.busy = false; updateSegNode(s); renderStage(); saveH(); pump(); });
+    var t0 = Date.now(), wasBuiltin = TR.mode === 'builtin';
+    translate(s.cs).then(function (en) {
+      s.en = en; s.st = en ? 'ok' : 'err';
+      if (wasBuiltin) { TR.errs = 0; if (++TR.ok >= 20) TR.reboots = 0; }
+      if (!TR.firstOk) { TR.firstOk = true; logEv('první překlad hotový za ' + (Date.now() - t0) + ' ms'); }
+    }, function (err) {
+      var n = err && err.name;
+      if (n === 'TimeoutError' && wasBuiltin) {
+        s.st = 'pending'; TR.queue.unshift(s); TR.busy = false;
+        restartTranslator('nedoběhl do ' + Math.round(TR_FINAL_MS / 1000) + ' s'); return 'restart';
+      }
+      s.st = 'err'; logEv('překlad selhal: ' + (n || '') + ' ' + ((err && err.message) || '')); onTrError(err);
+    }).then(function (r) { TR.busy = false; updateSegNode(s); updateCount(); renderStage(); saveH(); if (r !== 'restart') pump(); });
     return;
   }
   if (TR.wantInterim && TR.mode === 'builtin' && S.liveTr && interimCs && TR.translator) {
     TR.wantInterim = false;
     var src = interimCs, gen = interimGen;
     TR.busy = true;
-    TR.translator.translate(src).then(function (en) {
+    withTimeout(TR.translator.translate(src), TR_INTERIM_MS).then(function (en) {
       if (gen === interimGen && interimCs) { interimEn = String(en || '').trim(); renderStage(); }
-    }, function () {}).then(function () { TR.busy = false; pump(); });
+    }, function (err) {
+      if (err && err.name === 'TimeoutError') { TR.busy = false; restartTranslator('nedoběhl do ' + Math.round(TR_INTERIM_MS / 1000) + ' s'); return 'restart'; }
+    }).then(function (r) { TR.busy = false; if (r !== 'restart') pump(); });
     return;
   }
   TR.wantInterim = false;
@@ -1191,6 +1261,14 @@ $('#btnCopy').addEventListener('click', function () {
   var txt = buildTxt();
   (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(txt) : Promise.reject())
     .then(function () { toast('Přepis je zkopírovaný.'); }, function () { toast('Kopírování se nepovedlo, zkus Uložit .txt.'); });
+});
+$('#btnFill').addEventListener('click', function () {
+  prepareTranslator();             // z kliknutí, kdyby se překladač musel stáhnout
+  var n = 0;
+  H.forEach(function (s) { if (!s.sep && !s.en && TR.queue.indexOf(s) < 0) { s.st = 'pending'; TR.queue.push(s); updateSegNode(s); n++; } });
+  logEv('doplňuji ' + n + ' chybějících překladů');
+  toast(n ? 'Doplňuji ' + n + ' ' + plural(n, 'překlad', 'překlady', 'překladů') + '…' : 'Všechno je přeložené.');
+  updateCount(); pump();
 });
 $('#btnTxt').addEventListener('click', function () {
   if (!hasContent()) return toast('Přepis je zatím prázdný.');
