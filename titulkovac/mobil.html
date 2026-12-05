@@ -228,7 +228,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 'use strict';
 
 var TEST = window.__TK_TEST || {};
-var TIMING = { stuckStartMs: TEST.stuckStartMs || 8000, stuckRunMs: TEST.stuckRunMs || 45000, watchdogMs: TEST.watchdogMs || 2000 };
+var TIMING = { stuckStartMs: TEST.stuckStartMs || 8000, stuckRunMs: TEST.stuckRunMs || (/Android/i.test(navigator.userAgent) ? 12000 : 45000), watchdogMs: TEST.watchdogMs || 2000 };
 
 function $(s, r) { return (r || document).querySelector(s); }
 function $$(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
@@ -547,7 +547,7 @@ function dedupe(raw) {
 
 function newRec() {
   var sid = ++R.sid, rec = new SR();
-  rec.lang = 'cs-CZ'; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
+  rec.lang = 'cs-CZ'; rec.continuous = !isAndroid;   /* Android: po větách, nepřetržitý režim se tam zasekává */ rec.interimResults = true; rec.maxAlternatives = 1;
   if ('unspokenPunctuation' in rec) { try { rec.unspokenPunctuation = true; } catch (e) {} }
   function alive() { return sid === R.sid; }
   rec.onstart = function () { if (!alive()) return; R.state = 'running'; R.lastEv = Date.now(); logEv('poslech běží'); onListening(); };
@@ -567,7 +567,7 @@ function startSession() {
   var rec = newRec();
   R.rec = rec; R.state = 'starting'; R.startedAt = R.lastEv = Date.now(); R.err = null; R.gotResult = false;
   SESS = newSess();
-  logEv('start relace ' + (R.restarts + 1));
+  logEv('start relace ' + (R.restarts + 1) + (isAndroid ? ' (po větách)' : ''));
   try { rec.start(); }
   catch (err) { logEv('start selhal: ' + (err && err.name)); R.sid++; R.rec = null; R.fails++; scheduleRestart(backoff()); }
 }
