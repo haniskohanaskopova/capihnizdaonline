@@ -1,6 +1,7 @@
 {
   "flags": {
     "Mladé Buky": "nejednoznačná shoda názvů",
+    "Milín": "kanál nevysílá živě (mimo sezónu / jen záznam)",
     "Nové Mlýny": "kanál nevysílá živě (mimo sezónu / jen záznam)",
     "Frýdlant": "kanál nevysílá živě (mimo sezónu / jen záznam)",
     "Miletín": "kanál nevysílá živě (mimo sezónu / jen záznam)",
@@ -31,5 +32,5 @@
     "Supíkovice": "kanál nevysílá živě (mimo sezónu / jen záznam)",
     "Lípa u Havlíčkova Brodu": "video smazáno, kotva chybí – ověř ručně"
   },
-  "updated": "2026-12-23T12:01:40.992Z"
+  "updated": "2026-12-29T13:21:25.362Z"
 }
